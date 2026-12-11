@@ -9,39 +9,31 @@ It forms the visual pillar of a local AI ecosystem for video games (alongside `N
 
 ---
 
-## 1. Core Architectural Principles
+## 1. Core Architectural Principles & Locked-In v3 Grammar
 
-* **No blurry continuous latent spaces:** Avoid photographic VAEs or standard continuous diffusion that break the pixel grid, introduce blur, or create *mixels*. Pixchron operates directly in a **compact discrete structural token grammar** (currently open for fresh design and rework; an earlier prototype explored ~512 tokens for a `64x64` grid as a rough order-of-magnitude reference rather than a fixed specification).
-* **Constructive multi-layer generation:** An artwork is an ordered sequence of logical layers with native Alpha channel support:
-  * *Functional layers* (e.g., a clock = 1 full dial + 3 hands across 4 layers; an LPC character = body + clothing + hair).
-  * *Depth layers* (e.g., a landscape = background + midground + foreground).
-  * *Strict layer discipline:* An elementary subject (solid background, simple triangle) must fit on a single layer; a composite subject must be logically separated without *lazy occlusion* (a lower layer must not contain ugly gaps beneath an upper layer's element).
-* **Explicit color & palette encoding:**
-  * Channel-by-channel splitting of hexadecimal values (`R`, `G`, `B`, `A`) rather than generic subword text tokenization, preserving color arithmetic.
-  * Native support for **dynamic palette aliases declared in the prompt** (e.g., `tavern_wood = #6B4423`) to strictly follow artist-supplied palettes on the fly.
-  * Explicit support for full transparency (`alpha = 0`, canonicalized as `(0, 0, 0, 0)`).
+* **No blurry continuous latent spaces:** Avoid photographic VAEs or standard continuous diffusion that break the pixel grid, introduce blur, or create *mixels*. Pixchron operates directly in a **1D causal structural token grammar (`952` tokens)** decoded with **deterministic FSM logit masking** and a **Pointer-Generator Copy Head**:
+  * **Header (`Palette-First`):** `[CANVAS] [V:w] [V:h]` followed by `[PALETTE] ... [END_PALETTE]`. Slot `C0` is permanently hardcoded to `(0, 0, 0, 0)` (pure transparency). Declared palette slots `C1..C127` emit **8 hexadecimal nibble tokens** (`[H:0]..[H:F]` for `R_hi R_lo G_hi G_lo B_hi B_lo A_hi A_lo`), strictly decoupled from spatial coordinate tokens `[V:0..256]`.
+  * **Dynamic Prompt Alias Binding:** Prompt declarations such as `Palette: [tavern_wood = #6B4423]` are dynamically bound on the fly to `[ALIAS:0..31]`, allowing instant 1-token attention lookup for any arbitrary artist-supplied palette without a fixed word corpus.
+  * **Constructive Layer Container:** `[LAYER] [MODE:NORMAL|MIRROR_X|WRAP_XY] ... [END_LAYER]`, closed globally by `[END_IMAGE]`.
+  * **Freehand Core — BFS Adaptive Quadtree (`[QUAD_FULL]` / `[QUAD_ROI]`):** Coarse-to-fine hierarchical subdivision in Breadth-First Search order using `[SPLIT]`, `[SOLID:C0..C127]`, `[KEEP]`, and `[DITHER] [C:a] [C:b]` (`[END_QUAD]`), automatically skipping out-of-bounds quadrants on non-power-of-two `W × H` canvases.
+  * **Procedural Accelerators (`[TOOL:...]`):** Crisp non-antialiased pixel-art primitives (`LINE`, `RECT_FILL/OUTLINE`, `TRI_FILL/OUTLINE`, `ELLIPSE_FILL/OUTLINE`, and `TEXT` with built-in `3x5` / `5x7` bitmap fonts), gated until Stage 1B (*"Pencil First, Tools Second"*).
+* **In-Game Reproducibility & Control:** Supports `seed`, `temperature`, `top_p`, and `min_p` at inference time, while the compact token bytecode itself serves as a deterministic, cross-GPU save/exchange format.
 
 ---
 
 ## 2. Training Paradigm: "Reinforcement Diffusion"
 
-Training relies on **constructive generation via reinforcement learning with process supervision** (*Process Reward Model* + tree search such as *Tree-GRPO* / *VinePPO*).
-
-Rather than waiting until the entire image is finished to assign a single final score, the model generates layer by layer (or structural block by structural block). At logical boundaries, multiple candidate branches are evaluated: failing trajectories are pruned immediately at the point of error so generation can resume from the best branches.
+Training relies on **constructive generation via reinforcement learning with process supervision** (*Process-Reward GRPO* + tree search such as *Tree-GRPO* / *VinePPO* from Stage 1 onward).
 
 ### Dual-Critic Architecture (Anti-Reward Hacking)
 
-To prevent the generator from exploiting the visual blind spots of a VLM by producing noisy textures that game the score, evaluation is split into two critics:
-
 1. **Deterministic Mathematical Critic (GPU-vectorized, near-zero overhead):**
-   * Continuous perceptual color distance in **OKLab** space (weighted by alpha).
-   * Geometric overlap (IoU) on procedural stages.
-   * Pixel art hygiene: penalizing isolated orphan pixels, irregular *jaggies*, out-of-palette colors, and out-of-bounds `x*y` dimensions.
-   * *Layer Collapse* penalties (redundant empty layers, massive overwriting of lower layers, or layer counts inconsistent with the prompt).
+   * Continuous perceptual color distance in **OKLab** space (weighted by alpha, ignoring RGB when `alpha = 0`).
+   * Per-slot Process-Reward credit assignment (`W`, `H`, coarse/fine RGBA hex nibbles, palette parsimony, layer discipline).
+   * Geometric overlap (IoU) and pixel-art contour hygiene (orphan pixels, irregular *jaggies*, *Layer Collapse* penalties) from Stage 1 onward.
 2. **Multimodal Semantic Critic (`gemma-4-26B-A4B`, enabled from Stage 2 onward):**
    * Receives a **contact sheet** placing each isolated layer on a neutral background alongside the composited result (`[Layer 1] | [Layer 2] | ... | [Final Render]`).
-   * **Strict Nearest-Neighbor upscaling** before VLM ingestion, using an integer scaling factor aligned with the vision encoder's patch size (**`8x8` or `16x16`**, never bilinear filtering, and avoiding misaligned factors such as `10x10`).
-   * Served via **continuous micro-batching** (`vLLM` or `SGLang`), with *thinking* mode disabled and constrained short JSON output to maximize throughput.
+   * **Strict Nearest-Neighbor upscaling** (`8x8` or `16x16`) aligned with the vision encoder's patch size, served via continuous micro-batching (`vLLM` / `SGLang`).
 
 ---
 
@@ -49,63 +41,56 @@ To prevent the generator from exploiting the visual blind spots of a VLM by prod
 
 | Environment | Specifications | Engineering Constraints |
 | :--- | :--- | :--- |
-| **Training** | **MSI EdgeXpert** (NVIDIA DGX Spark / Grace Blackwell GB10 architecture, **120 GB** unified LPDDR5x memory @ ~273 GB/s) | Moderate memory bandwidth paired with a large coherent CPU/GPU memory pool: favor **GPU-batched vectorized operations** (avoiding Python multi-process IPC overhead) and the MoE `gemma-4-26B-A4B` (~3.8B active parameters) evaluated in micro-batches of 4 to 8 requests. |
-| **Deployment (In-Game)** | Modest player PC (**8 GB VRAM** shared with the 2D game, `Nota_player`, and `Flutist`) | Target inference footprint for Pixchron: **`< 1 GB VRAM`** (compact model `< 300M–500M` parameters, quantized). Multi-second generation latency is intentional and staged visually in-game. |
+| **Training** | **MSI EdgeXpert** (NVIDIA DGX Spark / Grace Blackwell GB10 architecture, **120 GB** unified LPDDR5x memory @ ~273 GB/s) | GPU-batched vectorized rollouts (`bfloat16`) and MoE `gemma-4-26B-A4B` (~3.8B active parameters) evaluated in micro-batches of 4 to 8 requests. |
+| **Deployment (In-Game)** | Modest player PC (**8 GB VRAM** shared with the 2D game, `Nota_player`, and `Flutist`) | Target inference footprint for Pixchron: **`< 1 GB VRAM`** (compact model `< 300M–500M` parameters, quantized). |
 
 ---
 
 ## 4. Curriculum Roadmap (Stages 0 to 4)
 
-### Stage 0 — Testbed: Canvas, Colors, Alpha & Layer Discipline *(CURRENT PRIORITY)*
-Mathematical validation of the RL loop, token grammar, and parallelism **without loading Gemma 4**.
-* **Task:** Generate an image of variable dimensions `x*y` with a specific background requested in the prompt:
-  * by standard color name (e.g., `brick red`, `midnight blue`),
-  * by hexadecimal code (`#RRGGBB` or `#RRGGBBAA`),
-  * by **arbitrary alias defined in the prompt** (e.g., `Palette: [ancient_vase = #4A7C59]. Generate a 32x48 ancient_vase background`),
-  * or a **blank transparent canvas** (`alpha = 0`).
-* **Structural requirement:** Strictly **1 single layer** followed by the end-of-image token. Opening any second layer is heavily penalized.
-* **Execution:** Fully GPU-vectorized evaluation environment (64 to 128 rollouts evaluated concurrently in a single tensor), wrapped behind an abstract `BaseCritic` interface.
-* **Reward function:**
-  * Continuous perceptual proximity score in **OKLab** space (properly handling `alpha = 0` so RGB distance is ignored when both target and output are transparent).
-  * Clear bonus for exact dimension + color match.
-  * **Entropy bonus** retained in the RL loss to prevent entropy collapse (stopping the model from freezing its weights into "always fill 100% of the canvas with a single color" before Stage 1).
-* **Graduation criterion to Stage 1:** Success rate stabilized around **95%–98%** (retaining 5%–10% of Stage 0 tasks as replay mix in subsequent stages).
+### Stage 0 — Testbed: Canvas, Colors, Alpha & Layer Discipline *(VALIDATED — 100.0% Greedy Graduation)*
+* **Task:** Variable `W × H` canvases (`80%` arbitrary non-standard dimensions) across standard color names (`32` colors), `#RRGGBB`/`#RRGGBBAA` hex codes, dynamic prompt-injected palette aliases with distractors, and blank transparent (`alpha = 0`) canvases on strictly **1 single layer**.
+* **Result:** Reached **`100.0%` (`256/256`)** greedy accuracy across all 4 categories (`100%` dimensions, `100%` single-layer compliance, `0.998` OKLab) in ~1.5h on NVIDIA GB10 (`24.7M` `small` preset).
 
-### Stage 1 — Geometric Primitives & Pixel Art Hygiene *(Deterministic Critic)*
-* Procedurally generated simple shapes (triangles, rectangles, circles, Bresenham lines without anti-aliasing).
-* Gradual transition from 1 layer (shape on transparent canvas) to 2 layers (solid background + distinct shape).
-* Geometric IoU reward + deterministic penalties on isolated pixels and jagged contour breaks.
+### Stage 1A — Freehand Shapes ("Pencil Only", Deterministic Critic) *(NEXT PRIORITY)*
+* Unmasks `[SPLIT]` (full BFS Quadtree subdivision), `[QUAD_ROI]`, and `[DITHER]` while keeping `[TOOL:...]` masked out.
+* Procedurally generated shapes (triangles, rectangles, circles, Bresenham lines) across 1 to 2 layers, scored via geometric IoU + pixel-art hygiene penalties (retaining 5%–10% Stage 0 replay mix with expanded prompt phrasing templates).
+
+### Stage 1B — Tool Mastery (Deterministic Critic + Token Tax)
+* Unmasks `[TOOL:...]` geometric/bitmap-text primitives and `[KEEP]` with a small per-token cost so tools emerge naturally as precision accelerators.
 
 ### Stage 2 — Rorschach Blots & `Image-to-PixelArt` Bootstrapping *(Hybrid Critic + Gemma 4)*
-* Procedurally generated symmetrical inkblots (thresholded Perlin/Simplex noise) provided as **image inputs** with instructions to transcribe and quantize them into clean pixel art.
-* Validation of Pixchron's reference-image encoder and activation of the micro-batched evaluation queue to `gemma-4-26B-A4B`.
+* Symmetrical procedural inkblots (`MIRROR_X`), reference-image encoder activation, and micro-batched `gemma-4-26B-A4B` evaluation.
 
 ### Stage 3 — Logical Multi-Layer Composition & Depth Planes *(Tree-GRPO + Contact Sheets)*
-* Multi-layer functional objects (flowers = stem + center + petals; clocks = full continuous dial + 3 independent hands) and landscapes structured by depth planes.
-* Systematic inspection of each isolated layer by Gemma 4 and heuristics to prevent lazy occlusion and *Layer Collapse*.
+* Multi-layer functional objects (flowers, clocks) and depth-plane landscapes without lazy occlusion or *Layer Collapse*.
 
 ### Stage 4 — Anatomy, Modular Sprites (LPC) & Art Direction
-* Human characters, multi-layer equipment aligned to the pixel with artist templates, everyday props, dishes, and in-game artworks generated in strict adherence to the game's art direction.
+* Modular LPC character/equipment layers, `WRAP_XY` seamless tilesets, props, and native `.aseprite` export.
 
 ---
 
-## 5. Expected Software Architecture & Guidelines for Antigravity
+## 5. Repository Layout & Quickstart
 
-Structure the Python repository (managed with `uv`, formatted/linted with `ruff`, built on `PyTorch`) with a clean separation of concerns:
+Managed with `uv`, linted with `ruff`, built on `PyTorch` (`cu130`):
 
-* `pyproject.toml` — Minimal, clean dependencies (`torch`, unit tests `pytest`, profiling utilities).
-* `src/pixchron/tokenizer/` — Text encoding/decoding, channel-by-channel hex splitting (`R`, `G`, `B`, `A`), dynamic prompt palette alias dictionary, and discrete structural image token grammar (to be designed/reworked cleanly for multi-layer generation).
-* `src/pixchron/rasterizer/` — Fast GPU renderer translating a Pixchron token sequence into a multi-layer tensor `(Batch, MaxLayers, 4, H, W)` in `uint8` / `float32`, plus Nearest-Neighbor upscaled contact sheet export (`8x8` / `16x16`).
-* `src/pixchron/model/` — Compact generator network architecture (text conditioning + modular hook for the Stage 2 reference-image encoder).
-* `src/pixchron/critics/` — Common `BaseCritic` interface:
-  * `deterministic.py`: vectorized PyTorch RGB -> OKLab conversion, continuous alpha/color rewards, dimension checks, and redundant-layer penalties.
-  * `vlm_gemma.py`: *(interface/stub only for now)* asynchronous micro-batched client for `gemma-4-26B-A4B`.
-* `src/pixchron/rl/` — Reinforcement learning training loop (GRPO / PPO with tunable entropy bonus, GPU-batched rollout generation, convergence and entropy logging).
-* `src/pixchron/curriculum/` — Procedural task generators:
-  * `stage0_canvas.py`: balanced sampling across color names, hex codes, prompt-injected arbitrary palettes, variable `x*y` dimensions, and transparent `alpha = 0` canvases.
-* `tests/` — Comprehensive unit tests (OKLab distance accuracy, `alpha = 0` edge cases, token-to-RGBA layer decoding, second-layer penalty on Stage 0).
+* `src/pixchron/tokenizer/` — Pixchron v3 vocabulary (`[V:*]`, `[H:0..F]`, `[ALIAS:*]`), prompt tokenizer, and per-stage `PixchronFSM` logit masking.
+* `src/pixchron/rasterizer/` — GPU-vectorized multi-layer renderer, bitmap fonts (`3x5`, `5x7`), and PNG / Nearest-Neighbor contact sheet / JSON metadata exporters.
+* `src/pixchron/model/` — Compact RoPE/RMSNorm/SwiGLU/GQA decoder-only Transformer with untied output projection, exact log-space Pointer-Generator Copy Head, KV-cache, and Stage 2 visual encoder hook.
+* `src/pixchron/critics/` — `BaseCritic`, GPU-vectorized `DeterministicStage0Critic` (OKLab + nibble slots), and `GemmaVLMCritic` stub.
+* `src/pixchron/curriculum/` — Adaptive Stage 0 procedural generator, OOD benchmark suite, and tutor demonstration synthesizer.
+* `src/pixchron/rl/` — Process-Reward GRPO trainer, adaptive entropy controller, live `summary.md` & `progress_grid.png` dashboard, and CLI entrypoint.
 
-### Immediate Implementation Scope
-1. **Do not implement the `gemma-4-26B-A4B` integration yet:** adhere strictly to the `BaseCritic` contract so plugging it in at Stage 2 requires no refactoring of the RL loop.
-2. **Co-design and keep the token grammar and `rasterizer` modular:** the token format is explicitly open for rework rather than tied to previous experiments, and should easily extend from Stage 0 (canvas fills) to Stage 1 (geometric drawing primitives).
-3. **Implement and validate Stage 0 end-to-end** with GPU-vectorized rollouts and live tracking of OKLab score, single-layer compliance, and policy entropy.
+```bash
+# Install environment & run test suite
+uv sync
+uv run ruff check src tests
+uv run pytest
+
+# Launch Stage 0 training with live dashboard & watchdog supervisor
+./scripts/run_stage0_watchdog.sh outputs/stage0_run \
+  --model-size small \
+  --duration-hours 1.5 \
+  --prompts-per-step 16 \
+  --group-size 16
+```
