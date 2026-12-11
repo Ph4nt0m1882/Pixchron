@@ -226,3 +226,43 @@ def test_stage0_grpo_v3_teacher_streak_and_dashboard(tmp_path: Path) -> None:
     grid_file = tmp_path / "progress_grid.png"
     render_progress_grid(showcase, [row], grid_file, max_dim=32)
     assert grid_file.exists()
+
+
+def test_kl_anchor_with_mixed_length_rollouts_has_zero_nan_skips() -> None:
+    """Regression test: activating KL reference model on mixed-length batches (12-token
+    transparent + 20-token hex) must never produce (-inf - -inf) NaNs on padded positions.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(7)
+
+    tok = PixchronTokenizer()
+    stage_cfg = StageGrammarConfig.stage0(max_canvas_size=32, max_layers=4)
+    curriculum = Stage0CanvasCurriculum(min_dim=2, max_dim=32, seed=7)
+    critic = DeterministicStage0Critic()
+
+    model = PixchronGenerator(PixchronModelConfig.tiny(vocab_size=tok.vocab_size)).to(device)
+    trainer = GRPOTrainer(
+        model=model,
+        tokenizer=tok,
+        critic=critic,
+        stage_config=stage_cfg,
+        grpo_config=GRPOConfig(
+            prompts_per_step=4,
+            group_size=4,
+            kl_coef=0.01,
+            ppo_epochs=2,
+        ),
+    )
+    trainer.update_reference_anchor(model.state_dict())
+
+    mixed_tasks = [
+        curriculum.sample_one(category="transparent"),
+        curriculum.sample_one(category="hex"),
+        curriculum.sample_one(category="palette_alias"),
+        curriculum.sample_one(category="named_color"),
+    ]
+    metrics, _, _, _ = trainer.train_step(mixed_tasks)
+    assert metrics.nan_skips == 0
+    assert trainer.nan_skips == 0
+    assert math.isfinite(metrics.policy_loss)
+    assert metrics.grad_norm > 0.0

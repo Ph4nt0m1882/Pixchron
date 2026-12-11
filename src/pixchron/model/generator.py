@@ -569,7 +569,13 @@ class PixchronGenerator(nn.Module):
         )
 
         safe_gen_ids = rollout.gen_ids.clamp(min=0)
-        token_log_probs = log_probs_all.gather(-1, safe_gen_ids.unsqueeze(-1)).squeeze(-1)
+        raw_token_lp = log_probs_all.gather(-1, safe_gen_ids.unsqueeze(-1)).squeeze(-1)
+        # Zero out post-EOS padded positions (~gen_mask) so (ref_lp - new_lp) is never (-inf - -inf)
+        token_log_probs = torch.where(
+            rollout.gen_mask,
+            raw_token_lp,
+            torch.zeros_like(raw_token_lp),
+        )
 
         probs = log_probs_all.exp()
         safe_lp = torch.where(rollout.fsm_masks, log_probs_all, torch.zeros_like(log_probs_all))
