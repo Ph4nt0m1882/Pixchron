@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -92,21 +93,27 @@ class StageGrammarConfig:
         )
 
     @classmethod
-    def stage1a(cls, max_canvas_size: int = 64) -> StageGrammarConfig:
+    def stage1a(
+        cls,
+        max_canvas_size: int = 64,
+        max_ops_per_layer: int = 1,
+        max_quad_splits: int = 96,
+        allow_quad_roi: bool = False,
+    ) -> StageGrammarConfig:
         """Stage 1A: Freehand BFS Quadtree only (pencil first, tools masked out)."""
         return cls(
             name="stage1a",
             allow_split=True,
             allow_dither=True,
             allow_keep=False,
-            allow_quad_roi=True,
+            allow_quad_roi=allow_quad_roi,
             allow_tools=False,
             allow_mirror_x=False,
             allow_wrap_xy=False,
             max_layers=4,
-            max_palette_colors=16,
-            max_ops_per_layer=4,
-            max_quad_splits=256,
+            max_palette_colors=8,
+            max_ops_per_layer=max_ops_per_layer,
+            max_quad_splits=max_quad_splits,
             max_canvas_size=max_canvas_size,
         )
 
@@ -311,6 +318,24 @@ class PixchronFSM:
         mask = torch.zeros(self.vocab.size, dtype=torch.bool, device=device)
         self.fill_mask(mask)
         return mask
+
+    def active_quad_features(self) -> tuple[float, float, float, float, float, float, float, float]:
+        """Return 8D normalized 2D spatial coords of the active BFS quadrant (zeros if inactive)."""
+        if self.state != FSMState.IN_QUAD_NODE or not self.bfs_queue:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        qx, qy, qsz = self.bfs_queue[0]
+        w = float(max(1, self.canvas_w))
+        h = float(max(1, self.canvas_h))
+        return (
+            1.0,
+            (qx + 0.5 * qsz) / w,
+            (qy + 0.5 * qsz) / h,
+            qx / w,
+            qy / h,
+            qsz / w,
+            qsz / h,
+            math.log2(max(1, qsz)) / 8.0,
+        )
 
     def _advance_quad_or_finish(self) -> None:
         if self.bfs_queue:
@@ -528,3 +553,12 @@ def build_batch_fsm_mask(
     for idx, fsm in enumerate(fsms):
         fsm.fill_mask(mask_cpu[idx])
     return mask_cpu.to(device=target_dev)
+
+
+def build_batch_quad_features(
+    fsms: list[PixchronFSM],
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Build a `(Batch, 8)` float32 tensor of active BFS quadrant 2D spatial features."""
+    feats = torch.tensor([fsm.active_quad_features() for fsm in fsms], dtype=torch.float32)
+    return feats.to(device=torch.device(device), non_blocking=True)

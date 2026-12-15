@@ -661,16 +661,20 @@ def rasterize_batch(
             programs=programs,
         )
 
-    # General multi-op path (BFS quadtrees, dithering, procedural tools)
-    comp_out = torch.zeros((bsz, 4, max_h, max_w), dtype=torch.uint8, device=dev)
+    # General multi-op path (BFS quadtrees, dithering, procedural tools):
+    # Render per-program layers on fast CPU memory to avoid thousands of tiny CUDA slice launches,
+    # then transfer the single packed batch tensor to `dev` and composite in one GPU kernel!
+    layers_cpu = torch.zeros((bsz, max_layers, 4, max_h, max_w), dtype=torch.uint8)
     for b, p in enumerate(programs):
-        if not p.valid:
+        if not p.valid or p.num_layers == 0:
             continue
-        img = rasterize_program(p, device=dev)
-        k = min(img.num_layers, max_layers)
+        img_cpu = rasterize_program(p, device="cpu")
+        k = min(img_cpu.num_layers, max_layers)
         if k > 0:
-            layers_out[b, :k, :, : p.height, : p.width] = img.layers_rgba[:k]
-        comp_out[b, :, : p.height, : p.width] = img.composite_rgba
+            layers_cpu[b, :k, :, : p.height, : p.width] = img_cpu.layers_rgba[:k]
+
+    layers_out = layers_cpu.to(dev, non_blocking=True)
+    comp_out = composite_layers_rgba(layers_out)
 
     return RasterizedBatch(
         layers_rgba=layers_out,

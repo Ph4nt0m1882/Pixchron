@@ -1,5 +1,9 @@
-# Local unversioned notes & scratch
+# Local unversioned notes, secrets & scratch
 notes/
+.env
+.env.*
+!.env.example
+mlruns/
 
 # Python / uv
 .venv/

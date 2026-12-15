@@ -9,8 +9,10 @@ description = "Constructive multi-layer pixel art generator trained via reinforc
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "mlflow-skinny>=2.20.0",
     "numpy>=2.1.0",
     "pillow>=11.0.0",
+    "python-dotenv>=1.0.1",
     "torch>=2.9.0",
 ]
 
@@ -22,6 +24,8 @@ dev = [
 
 [project.scripts]
 pixchron-stage0 = "pixchron.rl.train_stage0:main"
+pixchron-stage1a = "pixchron.rl.train_stage1a:main"
+pixchron-mlflow-upload = "pixchron.tracking.upload_run:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pixchron"]

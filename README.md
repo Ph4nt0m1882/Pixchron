@@ -52,11 +52,15 @@ Training relies on **constructive generation via reinforcement learning with pro
 * **Task:** Variable `W × H` canvases (`80%` arbitrary non-standard dimensions) across standard color names (`32` colors), `#RRGGBB`/`#RRGGBBAA` hex codes, dynamic prompt-injected palette aliases with distractors, and blank transparent (`alpha = 0`) canvases on strictly **1 single layer**.
 * **Result:** Reached **`100.0%` (`256/256`)** greedy accuracy across all 4 categories (`100%` dimensions, `100%` single-layer compliance, `0.998` OKLab) in ~1.5h on NVIDIA GB10 (`24.7M` `small` preset).
 
-### Stage 1A — Freehand Shapes ("Pencil Only", Deterministic Critic) *(NEXT PRIORITY)*
-* Unmasks `[SPLIT]` (full BFS Quadtree subdivision), `[QUAD_ROI]`, and `[DITHER]` while keeping `[TOOL:...]` masked out.
-* Procedurally generated shapes (triangles, rectangles, circles, Bresenham lines) across 1 to 2 layers, scored via geometric IoU + pixel-art hygiene penalties (retaining 5%–10% Stage 0 replay mix with expanded prompt phrasing templates).
+### Stage 1A — Freehand Shapes ("Pencil Only", Deterministic Critic) *(VALIDATED — Multi-Rung Graduation)*
+* **Task:** `26` canonical pixel-art shapes (squares, bars, crosses, L/T-brackets, hollow frames, right/isosceles triangles, diamonds, 2:1 isometric tiles, trapezoids, parallelograms, octagons, hexagons, circles, ellipses, capsules, semicircles, rings, crescents, teardrops, pixel hearts, 4/5/6/8-point stars, Bresenham lines, hollow diamonds) drawn purely with BFS Quadtree `[SPLIT]` subdivision (`[TOOL:...]` masked out) across a 3-rung mastery ladder:
+  * **Rung 1:** Standard centered shapes on 1 transparent layer.
+  * **Rung 2:** Shapes over arbitrary `W × H` colored backgrounds on strictly **2 constructive layers** (full Layer 0 background without lazy-occlusion holes + Layer 1 foreground shape).
+  * **Rung 3:** Full control over foreground color (`named`, `#HEX`, or prompt `alias`), size, off-center position, orientation, background, and `W × H`.
+* **Key Architectural Addition:** Active BFS quadrant 2D normalized spatial conditioning (`quad_in_mlp` gated by `is_quad` at Transformer input + output residual) + per-quadrant local BFS Process-Reward credit assignment + selective mastered-rung KL anchor.
+* **Result:** Graduated across all rungs (`24.84M` `small` preset): **Stage 0 Replay `97.5%`**, **Rung 1 `97.4%` (`IoU = 0.986`)**, **Rung 2 `91.0%–92.3%` (`IoU = 0.928`)**, **Rung 3 `79.5%–83.3%` (`IoU = 0.895`, `100%` dimensions, `100%` 1–2 layer discipline, `100%` background color, `92.3%` foreground color, `100%` zero-orphan contour hygiene)**.
 
-### Stage 1B — Tool Mastery (Deterministic Critic + Token Tax)
+### Stage 1B — Tool Mastery (Deterministic Critic + Token Tax) *(NEXT PRIORITY)*
 * Unmasks `[TOOL:...]` geometric/bitmap-text primitives and `[KEEP]` with a small per-token cost so tools emerge naturally as precision accelerators.
 
 ### Stage 2 — Rorschach Blots & `Image-to-PixelArt` Bootstrapping *(Hybrid Critic + Gemma 4)*
@@ -76,10 +80,11 @@ Managed with `uv`, linted with `ruff`, built on `PyTorch` (`cu130`):
 
 * `src/pixchron/tokenizer/` — Pixchron v3 vocabulary (`[V:*]`, `[H:0..F]`, `[ALIAS:*]`), prompt tokenizer, and per-stage `PixchronFSM` logit masking.
 * `src/pixchron/rasterizer/` — GPU-vectorized multi-layer renderer, bitmap fonts (`3x5`, `5x7`), and PNG / Nearest-Neighbor contact sheet / JSON metadata exporters.
-* `src/pixchron/model/` — Compact RoPE/RMSNorm/SwiGLU/GQA decoder-only Transformer with untied output projection, exact log-space Pointer-Generator Copy Head, KV-cache, and Stage 2 visual encoder hook.
-* `src/pixchron/critics/` — `BaseCritic`, GPU-vectorized `DeterministicStage0Critic` (OKLab + nibble slots), and `GemmaVLMCritic` stub.
-* `src/pixchron/curriculum/` — Adaptive Stage 0 procedural generator, OOD benchmark suite, and tutor demonstration synthesizer.
-* `src/pixchron/rl/` — Process-Reward GRPO trainer, adaptive entropy controller, live `summary.md` & `progress_grid.png` dashboard, and CLI entrypoint.
+* `src/pixchron/model/` — Compact RoPE/RMSNorm/SwiGLU/GQA decoder-only Transformer with untied output projection, 2D active-quadrant spatial conditioning (`quad_in_mlp`), exact log-space Pointer-Generator Copy Head, KV-cache, and Stage 2 visual encoder hook.
+* `src/pixchron/critics/` — `BaseCritic`, GPU-vectorized `DeterministicStage0Critic` (OKLab + nibble slots), `DeterministicStage1ACritic` (multi-layer IoU, anti-lazy-occlusion, `3×3` conv contour hygiene, per-quadrant BFS PRM), and `GemmaVLMCritic` stub.
+* `src/pixchron/curriculum/` — Adaptive Stage 0 & 26-shape 3-rung Stage 1A procedural generators, greedy benchmark suites, and minimal BFS quadtree demonstration synthesizers.
+* `src/pixchron/rl/` — Process-Reward GRPO trainer, adaptive entropy controller, mastered-rung KL anchor, live `summary.md` & Nearest-Neighbor `progress_grid.png` dashboards, and Stage 0 / Stage 1A CLI entrypoints.
+* `src/pixchron/tracking/` — Fault-tolerant remote MLflow live tracker (`.env`-configured) and retroactive run uploader (`pixchron-mlflow-upload`).
 
 ```bash
 # Install environment & run test suite
@@ -87,10 +92,10 @@ uv sync
 uv run ruff check src tests
 uv run pytest
 
-# Launch Stage 0 training with live dashboard & watchdog supervisor
-./scripts/run_stage0_watchdog.sh outputs/stage0_run \
+# Launch Stage 1A (26 canonical freehand shapes, 3-rung mastery curriculum)
+./scripts/run_stage1a_watchdog.sh outputs/stage1a_run \
   --model-size small \
-  --duration-hours 1.5 \
-  --prompts-per-step 16 \
-  --group-size 16
+  --duration-hours 20 \
+  --prompts-per-step 8 \
+  --group-size 8
 ```

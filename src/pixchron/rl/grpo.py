@@ -6,16 +6,17 @@ import copy
 import math
 import random
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
 from pixchron.critics.base import BaseCritic
 from pixchron.curriculum.stage0_canvas import (
     CATEGORIES,
-    CanvasTask,
     synthesize_stage0_program,
-    trace_program_fsm_masks,
+    trace_program_fsm_state,
 )
 from pixchron.model.generator import PixchronGenerator, RolloutBatch
 from pixchron.rasterizer.renderer import RasterizedBatch, rasterize_batch
@@ -120,6 +121,8 @@ class StepMetrics:
     avg_gen_tokens: float
     rollouts_per_sec: float
     category_success: dict[str, float]
+    iou: float = 1.0
+    rung_category_success: dict[str, float] = field(default_factory=dict)
 
 
 def compute_group_advantages(
@@ -225,10 +228,10 @@ def build_process_token_advantages(
 
 def _splice_demo_into_rollout(
     rollout: RolloutBatch,
-    replacements: dict[int, tuple[list[int], torch.Tensor]],
+    replacements: dict[int, tuple[list[int], torch.Tensor, torch.Tensor]],
     pad_id: int,
 ) -> RolloutBatch:
-    """Replace selected rollout rows with canonical teacher programs & exact FSM masks."""
+    """Replace selected rollout rows with canonical teacher programs, FSM masks & quad_feats."""
     if not replacements:
         return rollout
 
@@ -237,7 +240,7 @@ def _splice_demo_into_rollout(
     vocab_size = rollout.fsm_masks.shape[-1]
     p_len = rollout.prompt_len
 
-    max_demo_len = max(len(seq) for seq, _ in replacements.values())
+    max_demo_len = max(len(seq) for seq, _, _ in replacements.values())
     new_len = max(old_len, max_demo_len)
 
     gen_ids = torch.full((bsz, new_len), pad_id, dtype=torch.long, device=device)
@@ -251,12 +254,16 @@ def _splice_demo_into_rollout(
 
     fsm_masks = torch.zeros((bsz, new_len, vocab_size), dtype=torch.bool, device=device)
     fsm_masks[:, :old_len, :] = rollout.fsm_masks
-    # Ensure padded trailing steps have at least 1 allowed token so log_softmax is finite
     if new_len > old_len:
         fsm_masks[:, old_len:, pad_id] = True
 
+    quad_feats: torch.Tensor | None = None
+    if rollout.quad_feats is not None:
+        quad_feats = torch.zeros((bsz, new_len, 8), dtype=torch.float32, device=device)
+        quad_feats[:, :old_len, :] = rollout.quad_feats
+
     sequences = list(rollout.sequences)
-    for row_idx, (demo_seq, demo_fmask) in replacements.items():
+    for row_idx, (demo_seq, demo_fmask, demo_qfeats) in replacements.items():
         d_len = len(demo_seq)
         gen_ids[row_idx] = pad_id
         gen_ids[row_idx, :d_len] = torch.tensor(demo_seq, dtype=torch.long, device=device)
@@ -266,6 +273,9 @@ def _splice_demo_into_rollout(
         fsm_masks[row_idx, :d_len, :] = demo_fmask.to(device=device)
         if d_len < new_len:
             fsm_masks[row_idx, d_len:, pad_id] = True
+        if quad_feats is not None:
+            quad_feats[row_idx] = 0.0
+            quad_feats[row_idx, :d_len, :] = demo_qfeats.to(device=device)
         sequences[row_idx] = list(demo_seq)
 
     prompt_ids = rollout.full_ids[:, :p_len]
@@ -282,6 +292,7 @@ def _splice_demo_into_rollout(
         fsm_masks=fsm_masks,
         key_padding_mask=full_valid,
         sequences=sequences,
+        quad_feats=quad_feats,
     )
 
 
@@ -296,6 +307,7 @@ class GRPOTrainer:
         stage_config: StageGrammarConfig,
         grpo_config: GRPOConfig | None = None,
         ref_model: PixchronGenerator | None = None,
+        demo_synthesizer: Callable[[Any, PixchronVocab], list[int]] | None = None,
         seed: int = 42,
     ) -> None:
         self.model = model
@@ -305,6 +317,8 @@ class GRPOTrainer:
         self.cfg = grpo_config or GRPOConfig()
         self.ref_model = ref_model
         self.kl_active = ref_model is not None
+        self.kl_protected_rungs: set[int] | None = None
+        self.demo_synthesizer = demo_synthesizer or synthesize_stage0_program
         self.device = next(model.parameters()).device
         self.rng = random.Random(seed)
 
@@ -356,7 +370,11 @@ class GRPOTrainer:
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return cfg.entropy_coef_min + (cfg.entropy_coef - cfg.entropy_coef_min) * cosine
 
-    def update_reference_anchor(self, best_state_dict: dict[str, torch.Tensor]) -> None:
+    def update_reference_anchor(
+        self,
+        best_state_dict: dict[str, torch.Tensor],
+        protected_rungs: set[int] | None = None,
+    ) -> None:
         """Update frozen KL reference model to the latest greedy-validated best checkpoint."""
         if self.cfg.kl_coef <= 0.0:
             return
@@ -367,6 +385,7 @@ class GRPOTrainer:
                 p.requires_grad_(False)
         self.ref_model.load_state_dict(best_state_dict)
         self.ref_model.eval()
+        self.kl_protected_rungs = set(protected_rungs) if protected_rungs is not None else None
         self.kl_active = True
 
     def _evaluate_policy(
@@ -383,7 +402,7 @@ class GRPOTrainer:
 
     def train_step(
         self,
-        tasks: list[CanvasTask],
+        tasks: list[Any],
     ) -> tuple[StepMetrics, RolloutBatch, RasterizedBatch, torch.Tensor]:
         """Execute one full GRPO v3 step: rollout -> eval -> optional demo -> PPO update."""
         t0 = time.perf_counter()
@@ -394,7 +413,7 @@ class GRPOTrainer:
         for pg in self.optimizer.param_groups:
             pg["lr"] = lr_now
 
-        expanded_tasks: list[CanvasTask] = []
+        expanded_tasks: list[Any] = []
         prompt_token_lists: list[list[int]] = []
         for task in tasks:
             toks = self.tokenizer.encode_prompt(task.prompt, add_bos=True)
@@ -429,7 +448,7 @@ class GRPOTrainer:
         student_comps = student_critic_out.components
 
         # 3. Occasional tutor demonstration after >= 3 consecutive zero-success groups (no reset!)
-        demo_replacements: dict[int, tuple[list[int], torch.Tensor]] = {}
+        demo_replacements: dict[int, tuple[list[int], torch.Tensor, torch.Tensor]] = {}
         demo_rows: set[int] = set()
         if cfg.enable_teacher_demos:
             g_sz = cfg.group_size
@@ -438,26 +457,31 @@ class GRPOTrainer:
             for g_idx, task in enumerate(tasks):
                 lo, hi = g_idx * g_sz, (g_idx + 1) * g_sz
                 group_succ = sum(succ_list[lo:hi])
-                cat = task.category
+                task_rung = getattr(task, "rung", None)
+                streak_key = (
+                    f"r{task_rung}:{task.category}"
+                    if task_rung is not None
+                    else str(task.category)
+                )
                 if group_succ > 0.0:
                     # Only a genuine student success resets the streak
-                    self.cat_fail_streak[cat] = 0
+                    self.cat_fail_streak[streak_key] = 0
                 else:
-                    self.cat_fail_streak[cat] = self.cat_fail_streak.get(cat, 0) + 1
+                    self.cat_fail_streak[streak_key] = self.cat_fail_streak.get(streak_key, 0) + 1
                     if (
-                        self.cat_fail_streak[cat] >= cfg.teacher_streak_threshold
+                        self.cat_fail_streak[streak_key] >= cfg.teacher_streak_threshold
                         and self.rng.random() < cfg.teacher_demo_prob
                     ):
                         worst_local = min(range(g_sz), key=lambda k: rew_list[lo + k])
                         worst_row = lo + worst_local
-                        demo_seq = synthesize_stage0_program(task, vocab=self.tokenizer.vocab)
-                        demo_fmask = trace_program_fsm_masks(
+                        demo_seq = self.demo_synthesizer(task, self.tokenizer.vocab)
+                        demo_fmask, demo_qfeats = trace_program_fsm_state(
                             demo_seq,
                             self.stage_config,
                             vocab=self.tokenizer.vocab,
                             device=self.device,
                         )
-                        demo_replacements[worst_row] = (demo_seq, demo_fmask)
+                        demo_replacements[worst_row] = (demo_seq, demo_fmask, demo_qfeats)
                         demo_rows.add(worst_row)
 
         if demo_replacements:
@@ -475,6 +499,7 @@ class GRPOTrainer:
             train_critic_out = self.critic.evaluate(train_raster, expanded_tasks)
         else:
             train_rollout = student_rollout
+            train_raster = student_raster
             train_critic_out = student_critic_out
 
         # 4. Recompute `old_logprobs` via full parallel forward pass (eliminates bf16 KV drift
@@ -487,7 +512,23 @@ class GRPOTrainer:
                 torch.zeros_like(recomputed_old_lp),
             )
 
-        if cfg.use_process_rewards and train_critic_out.slot_rewards is not None:
+        custom_adv = (
+            self.critic.compute_token_advantages(
+                rollout=train_rollout,
+                batch=train_raster,
+                critic_out=train_critic_out,
+                tasks=expanded_tasks,
+                group_size=cfg.group_size,
+                vocab=self.tokenizer.vocab,
+                global_weight=cfg.global_adv_weight,
+                eps=cfg.adv_eps,
+            )
+            if cfg.use_process_rewards
+            else None
+        )
+        if custom_adv is not None:
+            adv_tok = custom_adv
+        elif cfg.use_process_rewards and train_critic_out.slot_rewards is not None:
             adv_tok = build_process_token_advantages(
                 rollout=train_rollout,
                 slot_rewards=train_critic_out.slot_rewards,
@@ -510,10 +551,23 @@ class GRPOTrainer:
             adv_tok[demo_idx_t] = adv_tok[demo_idx_t] * cfg.teacher_adv_scale
 
         ref_logprobs: torch.Tensor | None = None
+        kl_token_mask_f: torch.Tensor | None = None
         if self.kl_active and self.ref_model is not None and cfg.kl_coef > 0.0:
-            with torch.no_grad():
-                ref_lp, _, _ = self._evaluate_policy(self.ref_model, train_rollout)
-                ref_logprobs = ref_lp.detach()
+            if self.kl_protected_rungs is not None:
+                kl_rows = torch.tensor(
+                    [getattr(t, "rung", 0) in self.kl_protected_rungs for t in expanded_tasks],
+                    dtype=torch.bool,
+                    device=self.device,
+                )
+                if bool(kl_rows.any().item()):
+                    kl_token_mask_f = (train_rollout.gen_mask & kl_rows[:, None]).to(torch.float32)
+            else:
+                kl_token_mask_f = train_rollout.gen_mask.to(torch.float32)
+
+            if kl_token_mask_f is not None:
+                with torch.no_grad():
+                    ref_lp, _, _ = self._evaluate_policy(self.ref_model, train_rollout)
+                    ref_logprobs = ref_lp.detach()
 
         # 5. Clipped PPO / GRPO policy updates with anti-NaN guard
         self.model.train()
@@ -558,10 +612,16 @@ class GRPOTrainer:
             mean_entropy = (token_entropy * ent_mask_f).sum() / num_ent_decisions
             loss = policy_loss - ent_coef * mean_entropy
 
-            if ref_logprobs is not None and cfg.kl_coef > 0.0:
-                kl_diff = (ref_logprobs - new_logprobs).clamp(-20.0, 20.0)
+            if (
+                ref_logprobs is not None
+                and kl_token_mask_f is not None
+                and cfg.kl_coef > 0.0
+            ):
+                # Clamp forward KL upper bound to +3.0 so unmastered transitions never spike exp(20)
+                kl_diff = (ref_logprobs - new_logprobs).clamp(-8.0, 3.0)
                 kl_approx_ref = torch.exp(kl_diff) - kl_diff - 1.0
-                mean_kl_ref = (kl_approx_ref * gen_mask_f).sum() / num_active
+                kl_denom = kl_token_mask_f.sum().clamp(min=1.0)
+                mean_kl_ref = (kl_approx_ref * kl_token_mask_f).sum() / kl_denom
                 loss = loss + cfg.kl_coef * mean_kl_ref
 
             if not torch.isfinite(loss):
@@ -604,9 +664,16 @@ class GRPOTrainer:
 
         success_cpu = student_comps["success"].detach().cpu().tolist()
         cat_totals: dict[str, list[float]] = {}
+        rung_cat_totals: dict[str, list[float]] = {}
         for task_item, succ_val in zip(expanded_tasks, success_cpu, strict=True):
             cat_totals.setdefault(task_item.category, []).append(succ_val)
+            t_rung = getattr(task_item, "rung", None)
+            if t_rung is not None:
+                rung_cat_totals.setdefault(f"r{t_rung}:{task_item.category}", []).append(succ_val)
         category_success = {k: sum(vals) / len(vals) for k, vals in sorted(cat_totals.items())}
+        rung_category_success = {
+            k: sum(vals) / len(vals) for k, vals in sorted(rung_cat_totals.items())
+        }
 
         student_gen_mask_f = student_rollout.gen_mask.to(torch.float32)
         metrics = StepMetrics(
@@ -637,5 +704,7 @@ class GRPOTrainer:
             avg_gen_tokens=float(student_gen_mask_f.sum(dim=1).mean().item()),
             rollouts_per_sec=total_rollouts / elapsed,
             category_success=category_success,
+            iou=float(student_comps["iou"].mean().item()) if "iou" in student_comps else 1.0,
+            rung_category_success=rung_category_success,
         )
         return metrics, student_rollout, student_raster, student_rewards

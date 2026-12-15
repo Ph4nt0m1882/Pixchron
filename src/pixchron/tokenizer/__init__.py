@@ -1,6 +1,12 @@
 """Tokenizer, grammar definitions, and FSM logit masking for Pixchron."""
 
-from pixchron.tokenizer.fsm import FSMState, PixchronFSM, StageGrammarConfig, build_batch_fsm_mask
+from pixchron.tokenizer.fsm import (
+    FSMState,
+    PixchronFSM,
+    StageGrammarConfig,
+    build_batch_fsm_mask,
+    build_batch_quad_features,
+)
 from pixchron.tokenizer.grammar import (
     DEFAULT_VOCAB,
     MAX_CANVAS_SIZE,
@@ -31,6 +37,7 @@ __all__ = [
     "QUAD_SIZES",
     "StageGrammarConfig",
     "build_batch_fsm_mask",
+    "build_batch_quad_features",
     "extract_prompt_alias_slots",
     "extract_prompt_palette_aliases",
     "next_pow2",

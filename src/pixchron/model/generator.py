@@ -10,7 +10,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from pixchron.tokenizer.fsm import PixchronFSM, StageGrammarConfig, build_batch_fsm_mask
+from pixchron.tokenizer.fsm import (
+    PixchronFSM,
+    StageGrammarConfig,
+    build_batch_fsm_mask,
+    build_batch_quad_features,
+)
 from pixchron.tokenizer.grammar import (
     DEFAULT_VOCAB,
     END_IMAGE_TOKEN,
@@ -43,6 +48,7 @@ class PixchronModelConfig:
     rope_theta: float = 10000.0
     tie_word_embeddings: bool = False  # Untied output head prevents ±1 neighbor logit blur
     enable_copy_head: bool = True  # Pointer-Generator copy head over prompt tokens
+    enable_quad_pos: bool = True  # 2D active-quadrant spatial conditioning (zero extra tokens)
     d_copy: int = 128
 
     @classmethod
@@ -219,6 +225,7 @@ class RolloutBatch:
     fsm_masks: torch.Tensor  # (B, L_gen, V) bool
     key_padding_mask: torch.Tensor  # (B, L_prompt + L_gen) bool (True = real token, False = PAD)
     sequences: list[list[int]]  # Per-item visual token IDs (from [CANVAS] to [END_IMAGE])
+    quad_feats: torch.Tensor | None = None  # (B, L_gen, 8) float32 2D quadrant spatial features
 
 
 def _apply_inference_filters(
@@ -278,6 +285,21 @@ class PixchronGenerator(nn.Module):
             self.copy_gate = None
             self.copy_scale = 1.0
 
+        if config.enable_quad_pos:
+            self.quad_in_mlp: nn.Sequential | None = nn.Sequential(
+                nn.Linear(8, 128),
+                nn.SiLU(),
+                nn.Linear(128, config.d_model),
+            )
+            self.quad_pos_mlp: nn.Sequential | None = nn.Sequential(
+                nn.Linear(8, 128),
+                nn.SiLU(),
+                nn.Linear(128, config.d_model),
+            )
+        else:
+            self.quad_in_mlp = None
+            self.quad_pos_mlp = None
+
         cos, sin = _precompute_rope(
             config.d_model // config.n_heads,
             config.max_seq_len,
@@ -291,6 +313,14 @@ class PixchronGenerator(nn.Module):
         if self.copy_gate is not None:
             # Start copy gate slightly conservative (~0.27) so both copy & gen receive gradient
             nn.init.constant_(self.copy_gate.bias, -1.0)
+        if self.quad_in_mlp is not None:
+            # Zero-init final projection so Stage 0/1A checkpoints warm-start with identical logits
+            nn.init.zeros_(self.quad_in_mlp[2].weight)
+            nn.init.zeros_(self.quad_in_mlp[2].bias)
+        if self.quad_pos_mlp is not None:
+            # Zero-init final projection so Stage 0 checkpoints warm-start with identical logits
+            nn.init.zeros_(self.quad_pos_mlp[2].weight)
+            nn.init.zeros_(self.quad_pos_mlp[2].bias)
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -367,9 +397,13 @@ class PixchronGenerator(nn.Module):
         kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         pos_offset: int = 0,
         ref_images: torch.Tensor | None = None,
+        in_quad_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
         """Run Transformer backbone and return `(final_norm_hidden, new_kv_caches)`."""
         x = self.tok_emb(input_ids)
+        if self.quad_in_mlp is not None and in_quad_feats is not None:
+            q_in = in_quad_feats.to(x.dtype)
+            x = x + q_in[..., :1] * self.quad_in_mlp(q_in)
         if ref_images is not None:
             if self.ref_encoder is None:
                 raise RuntimeError("ref_images passed but no ref_encoder is attached")
@@ -378,6 +412,16 @@ class PixchronGenerator(nn.Module):
                 x = torch.cat([vis_emb, x], dim=1)
 
         seq_len = x.shape[1]
+        needed_len = pos_offset + seq_len
+        if needed_len > self.rope_cos.shape[0]:
+            new_max = max(needed_len, self.rope_cos.shape[0] * 2)
+            cos_ext, sin_ext = _precompute_rope(
+                self.config.d_model // self.config.n_heads,
+                new_max,
+                theta=self.config.rope_theta,
+            )
+            self.rope_cos = cos_ext.to(x.device)
+            self.rope_sin = sin_ext.to(x.device)
         cos = self.rope_cos[pos_offset : pos_offset + seq_len]
         sin = self.rope_sin[pos_offset : pos_offset + seq_len]
 
@@ -419,27 +463,16 @@ class PixchronGenerator(nn.Module):
         prompt_copy_keys: torch.Tensor | None = None,
         prompt_ids: torch.Tensor | None = None,
         prompt_valid: torch.Tensor | None = None,
+        quad_feats: torch.Tensor | None = None,
         temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute exact FSM-masked log-probabilities (with optional Pointer-Generator mixture).
-
-        Shared identically by incremental rollout generation and parallel PPO policy evaluation so
-        temperature scaling and pointer mixture probabilities match bit-for-bit.
-
-        Args:
-            hidden: Normalized hidden states ``(B, T, D)``.
-            fsm_masks: Allowed token mask ``(B, T, V)`` bool.
-            prompt_copy_keys: Projected prompt keys ``(B, L_p, D_copy)`` when copy head is enabled.
-            prompt_ids: Prompt token IDs ``(B, L_p)``.
-            prompt_valid: Prompt non-pad mask ``(B, L_p)`` bool.
-            temperature: Positive sampling temperature (consistent across rollout & PPO ratio).
-
-        Returns:
-            ``(log_probs, copy_gate_probs)`` of shapes ``(B, T, V)`` and ``(B, T)`` in ``float32``.
-        """
+        """Compute exact FSM-masked log-probabilities (with Pointer-Generator & 2D quad pos)."""
         inv_temp = 1.0 / max(1e-5, float(temperature))
         bsz, t_steps, _ = hidden.shape
         vocab_size = fsm_masks.shape[-1]
+
+        if self.quad_pos_mlp is not None and quad_feats is not None:
+            hidden = hidden + self.quad_pos_mlp(quad_feats.to(hidden.dtype))
 
         gen_logits = self.lm_head(hidden).float() * inv_temp
         masked_gen = gen_logits.masked_fill(~fsm_masks, float("-inf"))
@@ -543,12 +576,24 @@ class PixchronGenerator(nn.Module):
         Returns:
             ``(token_log_probs, token_entropy, copy_gate_probs)``, each of shape ``(B, L_gen)``.
         """
+        p_len = rollout.prompt_len
+        gen_len = rollout.gen_ids.shape[1]
+        in_quad_feats: torch.Tensor | None = None
+        if self.quad_in_mlp is not None and rollout.quad_feats is not None and gen_len > 0:
+            bsz = rollout.full_ids.shape[0]
+            in_len = rollout.full_ids.shape[1] - 1
+            in_quad_feats = torch.zeros(
+                (bsz, in_len, rollout.quad_feats.shape[-1]),
+                dtype=rollout.quad_feats.dtype,
+                device=rollout.full_ids.device,
+            )
+            in_quad_feats[:, p_len - 1 : p_len - 1 + gen_len, :] = rollout.quad_feats
+
         hidden, _ = self.forward_hidden(
             rollout.full_ids[:, :-1],
             key_padding_mask=rollout.key_padding_mask[:, :-1],
+            in_quad_feats=in_quad_feats,
         )
-        p_len = rollout.prompt_len
-        gen_len = rollout.gen_ids.shape[1]
         gen_hidden = hidden[:, p_len - 1 : p_len - 1 + gen_len, :]
 
         prompt_copy_keys: torch.Tensor | None = None
@@ -565,6 +610,7 @@ class PixchronGenerator(nn.Module):
             prompt_copy_keys=prompt_copy_keys,
             prompt_ids=prompt_ids,
             prompt_valid=prompt_valid,
+            quad_feats=rollout.quad_feats,
             temperature=temperature,
         )
 
@@ -647,9 +693,11 @@ class PixchronGenerator(nn.Module):
         gen_mask_list: list[torch.Tensor] = []
         old_lp_list: list[torch.Tensor] = []
         fsm_mask_list: list[torch.Tensor] = []
+        quad_feat_list: list[torch.Tensor] = []
 
         running_pad_mask = prompt_valid
         pos_offset = prompt_len
+        step_quad_feats = build_batch_quad_features(fsms, device=device)
 
         for _ in range(max_new_tokens):
             if all(finished):
@@ -662,6 +710,7 @@ class PixchronGenerator(nn.Module):
                 prompt_copy_keys=prompt_copy_keys,
                 prompt_ids=prompt_ids,
                 prompt_valid=prompt_valid,
+                quad_feats=step_quad_feats[:, None, :],
                 temperature=eff_temp,
             )
             log_probs = log_probs_3d.squeeze(1)  # (B, V)
@@ -682,6 +731,7 @@ class PixchronGenerator(nn.Module):
             gen_mask_list.append(active_now)
             old_lp_list.append(torch.where(active_now, chosen_lp, torch.zeros_like(chosen_lp)))
             fsm_mask_list.append(step_fsm_mask)
+            quad_feat_list.append(step_quad_feats)
 
             chosen_cpu = chosen.tolist()
             for i in range(bsz):
@@ -695,6 +745,7 @@ class PixchronGenerator(nn.Module):
             if all(finished):
                 break
 
+            step_quad_feats = build_batch_quad_features(fsms, device=device)
             running_pad_mask = torch.cat([running_pad_mask, active_now[:, None]], dim=1)
             step_in = chosen_masked[:, None]
             next_hidden, kv_caches = self.forward_hidden(
@@ -702,6 +753,7 @@ class PixchronGenerator(nn.Module):
                 key_padding_mask=running_pad_mask,
                 kv_caches=kv_caches,
                 pos_offset=pos_offset,
+                in_quad_feats=step_quad_feats[:, None, :],
             )
             pos_offset += 1
 
@@ -709,6 +761,7 @@ class PixchronGenerator(nn.Module):
         gen_mask = torch.stack(gen_mask_list, dim=1)
         old_logprobs = torch.stack(old_lp_list, dim=1)
         fsm_masks = torch.stack(fsm_mask_list, dim=1)
+        quad_feats = torch.stack(quad_feat_list, dim=1)
 
         full_ids = torch.cat([prompt_ids, gen_ids], dim=1)
         full_valid = torch.cat([prompt_valid, gen_mask], dim=1)
@@ -722,4 +775,5 @@ class PixchronGenerator(nn.Module):
             fsm_masks=fsm_masks,
             key_padding_mask=full_valid,
             sequences=sequences,
+            quad_feats=quad_feats,
         )

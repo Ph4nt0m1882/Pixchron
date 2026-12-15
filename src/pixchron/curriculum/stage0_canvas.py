@@ -214,16 +214,30 @@ def trace_program_fsm_masks(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Replay `token_ids` through `PixchronFSM` and return `(L, V)` allowed boolean masks."""
+    masks, _ = trace_program_fsm_state(token_ids, stage_config, vocab=vocab, device=device)
+    return masks
+
+
+def trace_program_fsm_state(
+    token_ids: list[int],
+    stage_config: StageGrammarConfig,
+    vocab: PixchronVocab = DEFAULT_VOCAB,
+    device: torch.device | str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replay `token_ids` through `PixchronFSM`, returning `((L, V) masks, (L, 8) quad_feats)`."""
     fsm = PixchronFSM(config=stage_config, vocab=vocab)
     masks = torch.zeros((len(token_ids), vocab.size), dtype=torch.bool)
+    qfeats = torch.zeros((len(token_ids), 8), dtype=torch.float32)
     for idx, tid in enumerate(token_ids):
         fsm.fill_mask(masks[idx])
+        qfeats[idx] = torch.tensor(fsm.active_quad_features(), dtype=torch.float32)
         if not masks[idx, tid].item():
             raise ValueError(
                 f"Token {vocab.id_to_token[tid]} at {idx} disallowed by {stage_config.name}"
             )
         fsm.step(tid)
-    return masks.to(device=device)
+    dev = torch.device(device)
+    return masks.to(device=dev), qfeats.to(device=dev)
 
 
 class Stage0CanvasCurriculum:

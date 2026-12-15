@@ -1,4 +1,4 @@
-"""Procedural curriculum generators."""
+"""Procedural curriculum generators (Stage 0 & Stage 1A)."""
 
 from pixchron.curriculum.stage0_canvas import (
     CATEGORIES,
@@ -12,16 +12,44 @@ from pixchron.curriculum.stage0_canvas import (
     synthesize_stage0_program,
     trace_program_fsm_masks,
 )
+from pixchron.curriculum.stage1a_shapes import (
+    POSITION_PRESETS,
+    SHAPE_KINDS,
+    SHAPE_SYNONYMS,
+    SIZE_PRESETS,
+    STAGE1A_CATEGORIES,
+    ShapeTask,
+    Stage1AMasteryCurriculum,
+    build_stage1a_eval_suites,
+    build_stage1a_showcase_tasks,
+    encode_mask_to_bfs_quadtree,
+    render_target_shape_mask,
+    resolve_shape_box,
+    synthesize_stage1a_program,
+)
 
 __all__ = [
     "CATEGORIES",
     "CanvasTask",
     "NAMED_COLORS",
     "OOD_ALIAS_IDENTIFIERS",
+    "POSITION_PRESETS",
+    "SHAPE_KINDS",
+    "SHAPE_SYNONYMS",
+    "SIZE_PRESETS",
+    "STAGE1A_CATEGORIES",
+    "ShapeTask",
     "Stage0CanvasCurriculum",
+    "Stage1AMasteryCurriculum",
     "build_fixed_eval_suite",
     "build_ood_eval_suite",
     "build_showcase_tasks",
+    "build_stage1a_eval_suites",
+    "build_stage1a_showcase_tasks",
+    "encode_mask_to_bfs_quadtree",
+    "render_target_shape_mask",
+    "resolve_shape_box",
     "synthesize_stage0_program",
+    "synthesize_stage1a_program",
     "trace_program_fsm_masks",
 ]
